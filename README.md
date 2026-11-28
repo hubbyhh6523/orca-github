@@ -65,7 +65,7 @@ curl -s -X POST http://localhost:8787/mcp \
   | grep -o '"name":"[a-z_]*"' | sort -u | wc -l
 ```
 
-默认配置下，最后一串应输出 25：28 只只读工具减去 3 个被 `TOOL_POLICY` 关掉的组织工具，写工具因为 `WRITE_MODE=off` 全部隐藏。如果 curl 返回协议错误，改用 MCP Inspector:
+当前配置（`WRITE_MODE=ask`、`TOOL_POLICY={}`）下，最后一串应输出 46：28 个只读工具加 18 个写工具，全部启用。如果 curl 返回协议错误，改用 MCP Inspector:
 
 ```bash
 npx @modelcontextprotocol/inspector
@@ -113,8 +113,40 @@ curl -s -X POST $URL/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | grep -o '"name":"[a-z_]*"' | sort -u | wc -l    # 期望 25
+  | grep -o '"name":"[a-z_]*"' | sort -u | wc -l    # 期望 46
 ```
+
+### 2.7 部署到 blitz（Node 容器）
+
+同一份代码还有一个 Node 入口 `src/node-server.ts`：普通 `node:http` 服务器，不依赖 Workers 运行时，与 Worker 入口行为一致（`/healthz`、`/mcp` 鉴权、未配置时 503）。用于 Cloudflare 不可达的环境（例如 workers.dev 的 DNS 被污染）。
+
+```bash
+npm run build:node   # esbuild 打包成单个文件 dist/node-server.mjs
+npm run start:node   # node dist/node-server.mjs，监听 0.0.0.0:$PORT（默认 8080）
+```
+
+仓库里已有 `Dockerfile`（多阶段构建：构建阶段打包，运行阶段只有 Node + 单文件镜像）。在 blitz 新建应用时选该仓库的 main 分支、Dockerfile 构建，端口填 `8080`，并在面板里设置以下环境变量（密钥只填在面板里，绝不写进代码或仓库）：
+
+| 变量 | 说明 |
+| --- | --- |
+| `PORT` | 监听端口，默认 `8080` |
+| `GITHUB_TOKEN` | GitHub PAT（与 Worker 的 Secret 同值） |
+| `MCP_AUTH_TOKEN` | MCP 访问令牌，至少 32 字符（与 Worker 的 Secret 同值） |
+| `WRITE_MODE` | `ask`（写操作二次确认） |
+| `TOOL_POLICY` | `{}`（全部 46 个工具都启用） |
+| `ALLOWED_REPOS` | 为空表示不额外限制 |
+| `MAX_OUTPUT_CHARS` | `20000` |
+| `MAX_FILE_BYTES` | `100000` |
+
+验证（把 `<blitz域名>` 换成应用实际域名）：
+
+```bash
+curl -i https://<blitz域名>/healthz          # 期望 200 ok
+curl -i -X POST https://<blitz域名>/mcp      # 期望 401
+# 带令牌调 tools/list，期望 46
+```
+
+Magpie 里接 blitz 部署时，url 填 `https://<blitz域名>/mcp`，headers 与接 Worker 时相同。
 
 ## 3. 接入 Magpie
 
@@ -155,7 +187,7 @@ curl -s -X POST $URL/mcp \
 2. 把 `wrangler.toml` 里的 `WRITE_MODE` 改为 `"ask"`，然后 `npm run deploy`。
 3. 写工具第一次调用只会返回预览，不会执行。确认内容无误后，带 `confirm=true` 再调用一次才会真正执行。
 4. 想关掉某个工具，在 `TOOL_POLICY` 里加上 `"工具名":"off"`，例如 `"delete_file":"off"`。
-5. 开启 ask 后工具数量为 41：25 个只读加 16 个写，`create_repository` 和 `fork_repository` 仍被关闭。
+5. 开启 ask 后工具数量为 41：25 个只读加 16 个写，`create_repository` 和 `fork_repository` 仍被关闭。当前线上部署把 `TOOL_POLICY` 清空为 `{}`，46 个工具全部启用（28 个读 + 18 个写）。
 
 ## 5. 轮换与撤消
 

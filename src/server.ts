@@ -1,5 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/server";
-import { env as rawEnv } from "cloudflare:workers";
+import { McpServer, type McpRequestContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { GhError, GitHub } from "./github";
 import { PolicyError, assertRepoAllowed, decide, isVisible, resolveMode } from "./policy";
@@ -35,14 +34,21 @@ type Register = (
   cb: (args: any) => Promise<unknown>
 ) => unknown;
 
-export function createServer(): McpServer {
-  const env = rawEnv as unknown as Env;
+// env 可由调用方传入（Node 入口传 process.env 拼出的 Env）；
+// Worker 入口的 handler 传的是 McpRequestContext，此时改从 Cloudflare Workers
+// 绑定读取。动态 import 保证 Node 下永远不加载 cloudflare:workers。
+export async function createServer(envOrCtx?: Env | McpRequestContext): Promise<McpServer> {
+  const e: Env =
+    envOrCtx !== undefined &&
+    typeof (envOrCtx as Env).GITHUB_TOKEN === "string"
+      ? (envOrCtx as Env)
+      : ((await import("cloudflare:workers")).env as unknown as Env);
   const server = new McpServer({ name: "github-mcp-personal", version: "1.0.0" });
   const register = server.registerTool.bind(server) as unknown as Register;
-  const gh = new GitHub(env.GITHUB_TOKEN);
-  const maxOut = num(env.MAX_OUTPUT_CHARS, 20000, 1000, 100000);
-  const maxBytes = num(env.MAX_FILE_BYTES, 100000, 1000, 1000000);
-  const secrets = [env.GITHUB_TOKEN, env.MCP_AUTH_TOKEN];
+  const gh = new GitHub(e.GITHUB_TOKEN);
+  const maxOut = num(e.MAX_OUTPUT_CHARS, 20000, 1000, 100000);
+  const maxBytes = num(e.MAX_FILE_BYTES, 100000, 1000, 1000000);
+  const secrets = [e.GITHUB_TOKEN, e.MCP_AUTH_TOKEN];
 
   const out = (text: string, isError = false) => ({
     content: [{ type: "text" as const, text: truncate(redact(text, secrets), maxOut) }],
@@ -50,9 +56,9 @@ export function createServer(): McpServer {
   });
 
   for (const def of ALL_TOOLS) {
-    if (!isVisible(def.name, def.kind, env)) continue;
+    if (!isVisible(def.name, def.kind, e)) continue;
 
-    const withConfirm = def.kind === "write" || resolveMode(def.name, def.kind, env) === "ask";
+    const withConfirm = def.kind === "write" || resolveMode(def.name, def.kind, e) === "ask";
     const schema = withConfirm
       ? def.input.extend({
           confirm: z.boolean().optional().describe("确认执行。首次调用不带，用于预览。"),
@@ -71,18 +77,18 @@ export function createServer(): McpServer {
       async (args: any) => {
         try {
           if (typeof args.owner === "string" && typeof args.repo === "string") {
-            assertRepoAllowed(args.owner, args.repo, env);
+            assertRepoAllowed(args.owner, args.repo, e);
           }
           const { confirm, ...rest } = args ?? {};
           const summary = def.preview ? def.preview(rest) : `执行 ${def.name}`;
-          const d = decide(def.name, def.kind, env, confirm, summary);
+          const d = decide(def.name, def.kind, e, confirm, summary);
           if (d.action === "deny") return out(d.message, true);
           if (d.action === "confirm") {
             return out(`${d.message}\n参数: ${JSON.stringify(rest).slice(0, 800)}`);
           }
-          return out(await def.run(rest, { gh, env, maxBytes }));
-        } catch (e) {
-          return out(errText(e), true);
+          return out(await def.run(rest, { gh, env: e, maxBytes }));
+        } catch (err) {
+          return out(errText(err), true);
         }
       }
     );
